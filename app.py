@@ -1,11 +1,13 @@
 """
 app.py
 ------
-Module 7: Optional College Demo Web Frontend using `Streamlit`.
-Thin visual wrapper that imports Modules 2 -> 5 directly without altering backend logic,
-providing a split-screen editor/auditor and a visual NetworkX dependency graph.
+Module 7: Executive Web Dashboard using `Streamlit`.
+Uses a spacious, full-width vertical dashboard layout with a collapsible source-code
+drawer so KPI cards, issue breakdowns, and NetworkX graphs have generous breathing room.
 """
 
+import hashlib
+import json
 from pathlib import Path
 import tempfile
 import networkx as nx
@@ -18,9 +20,54 @@ from schemas import CodeIssue, ContextPackage, ReviewReport
 from security_scanner import SecurityAlert, run_security_scan
 
 st.set_page_config(
-    page_title="AI Code Guardian",
+    page_title="CodeLens — AI Code Guardian",
     page_icon="🛡️",
     layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# --- Spacious, Minimalist Styling ---
+st.markdown(
+    """
+    <style>
+    .block-container {
+        max-width: 1280px;
+        padding-top: 2rem;
+        padding-bottom: 3rem;
+        padding-left: 2.5rem;
+        padding-right: 2.5rem;
+    }
+    .kpi-card {
+        background-color: #161b22;
+        border: 1px solid #30363d;
+        border-radius: 12px;
+        padding: 20px 24px;
+        margin-bottom: 1rem;
+    }
+    .kpi-title {
+        font-size: 0.78rem;
+        text-transform: uppercase;
+        letter-spacing: 0.07em;
+        color: #8b949e;
+        margin-bottom: 6px;
+    }
+    .kpi-value {
+        font-size: 2rem;
+        font-weight: 700;
+        color: #f0f6fc;
+        line-height: 1.2;
+    }
+    .kpi-sub {
+        font-size: 0.84rem;
+        margin-top: 6px;
+    }
+    .pill-critical { color: #ff7b72; font-weight: 600; }
+    .pill-warning  { color: #d29922; font-weight: 600; }
+    .pill-good     { color: #3fb950; font-weight: 600; }
+    .pill-neutral  { color: #8b949e; }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 SEVERITY_BADGES = {
@@ -28,6 +75,48 @@ SEVERITY_BADGES = {
     "Warning": "🟡 WARNING",
     "Info": "🔵 INFO",
 }
+
+CONCEPT_GLOSSARY = {
+    "Blast-Radius Callers": (
+        "**What it means:** Upstream files in your project that import the target file.\n\n"
+        "**Why it matters:** If you modify a function or introduce a bug in the target file, "
+        "every **Blast-Radius Caller** is at immediate risk of breaking."
+    ),
+    "Imported Neighbors": (
+        "**What it means:** Downstream local files that the target file imports and calls.\n\n"
+        "**Why it matters:** CodeLens extracts the exact AST source code of these neighbor functions "
+        "to trace cross-file vulnerabilities (such as unsanitized input flowing into a database query)."
+    ),
+    "Circular Dependencies": (
+        "**What it means:** Two or more modules that import each other directly or indirectly "
+        "(e.g., `A.py → B.py → A.py`).\n\n"
+        "**Why it matters:** Causes `ImportError` crashes at runtime, tight architectural coupling, "
+        "and makes unit testing difficult."
+    ),
+    "AST Gatekeeper": (
+        "**What it means:** Abstract Syntax Tree compiler check executed locally before any AI call.\n\n"
+        "**Why it matters:** Catches syntax errors in `< 5 ms` with zero API cost and measures "
+        "structural complexity (function line length and loop/if nesting depth)."
+    ),
+}
+
+if "audit_cache" not in st.session_state:
+    st.session_state["audit_cache"] = {}
+
+
+def _compute_audit_hash(code: str, context_pkg: ContextPackage, model_name: str) -> str:
+    """Computes a SHA-256 fingerprint of the target code, neighbor definitions, and model."""
+    payload = json.dumps(
+        {
+            "code": code.replace("\r\n", "\n"),
+            "target_file": context_pkg.target_file,
+            "extracted_definitions": context_pkg.extracted_definitions,
+            "circular_dependencies": context_pkg.circular_dependencies,
+            "model": model_name,
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _list_project_py_files(project_dir: Path) -> list[str]:
@@ -42,110 +131,232 @@ def _list_project_py_files(project_dir: Path) -> list[str]:
     return sorted(files)
 
 
-def _graph_to_dot(graph: nx.DiGraph, target_rel: str) -> str:
+def _graph_to_dot(graph: nx.DiGraph, target_rel: str | None = None) -> str:
     """Converts a NetworkX DiGraph into a Graphviz DOT string for clean browser rendering."""
     lines = [
         "digraph DependencyGraph {",
         "  rankdir=LR;",
         '  bgcolor="transparent";',
-        '  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11, margin="0.18,0.10"];',
-        '  edge [color="#888888", arrowsize=0.8];',
+        '  splines=true;',
+        '  nodesep=0.55;',
+        '  ranksep=0.95;',
+        '  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=12, margin="0.24,0.14"];',
+        '  edge [color="#6e7681", arrowsize=0.9, penwidth=1.4];',
     ]
 
-    neighbors = set(graph.successors(target_rel)) if target_rel in graph else set()
-    callers = set(graph.predecessors(target_rel)) if target_rel in graph else set()
+    neighbors = set(graph.successors(target_rel)) if (target_rel and target_rel in graph) else set()
+    callers = set(graph.predecessors(target_rel)) if (target_rel and target_rel in graph) else set()
 
     for node in graph.nodes():
         if node.startswith("_audit_preview_"):
             continue
-        if node == target_rel:
+        if target_rel and node == target_rel:
             fill, font, border = "#1f6feb", "white", "#58a6ff"
         elif node in neighbors:
             fill, font, border = "#238636", "white", "#3fb950"
         elif node in callers:
             fill, font, border = "#9e6a03", "white", "#d29922"
         else:
-            fill, font, border = "#21262d", "#c9d1d9", "#30363d"
+            fill, font, border = "#161b22", "#c9d1d9", "#30363d"
 
         lines.append(f'  "{node}" [fillcolor="{fill}", fontcolor="{font}", color="{border}"];')
 
     for src, dst in graph.edges():
         if src.startswith("_audit_preview_") or dst.startswith("_audit_preview_"):
             continue
-        edge_color = "#58a6ff" if (src == target_rel or dst == target_rel) else "#6e7681"
-        lines.append(f'  "{src}" -> "{dst}" [color="{edge_color}"];')
+        is_active = target_rel and (src == target_rel or dst == target_rel)
+        edge_color = "#58a6ff" if is_active else "#484f58"
+        pen = "1.9" if is_active else "1.1"
+        lines.append(f'  "{src}" -> "{dst}" [color="{edge_color}", penwidth={pen}];')
 
     lines.append("}")
     return "\n".join(lines)
+
+
+def _render_kpi_card(title: str, value: str, subtitle: str, status_class: str = "pill-neutral") -> None:
+    """Renders a spacious dark-mode KPI metric card."""
+    st.markdown(
+        f"""
+        <div class="kpi-card">
+            <div class="kpi-title">{title}</div>
+            <div class="kpi-value">{value}</div>
+            <div class="kpi-sub {status_class}">{subtitle}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def _render_issue_card(issue: CodeIssue) -> None:
     """Renders an expandable card for a single CodeIssue."""
     badge = SEVERITY_BADGES.get(issue.severity, issue.severity)
     line_tag = f"Line {issue.line_number}" if issue.line_number > 0 else "File-level"
-    header = f"{badge} | [{issue.category}] {issue.title} ({line_tag})"
+    header = f"{badge}  •  {issue.category}  •  {issue.title} ({line_tag})"
 
     with st.expander(header, expanded=(issue.severity == "Critical")):
-        st.markdown(f"**Explanation:** {issue.explanation}")
-        st.markdown("**Suggested Fix:**")
+        st.markdown(f"**Root Cause & Impact:** {issue.explanation}")
+        st.markdown("**Recommended Remediation:**")
         st.code(issue.suggested_fix, language="python")
 
 
-# --- Header ---
-st.title("🛡️ AI Code Guardian")
-st.caption("Hybrid Neuro-Symbolic Python Code Reviewer — AST Gatekeeper • NetworkX Graph • Bandit • Gemini")
+def _build_markdown_report(target_rel: str, report: ReviewReport, context_pkg: ContextPackage | None) -> str:
+    """Generates a downloadable Markdown audit report."""
+    lines = [
+        f"# CodeLens Audit Report — `{target_rel}`",
+        f"- **Health Score:** {report.overall_health_score} / 10",
+        f"- **Total Issues:** {len(report.issues)}",
+        "",
+        "## Architecture Summary",
+        report.architecture_summary,
+        "",
+    ]
+    if context_pkg:
+        lines.extend(
+            [
+                "## Dependency Context",
+                f"- **Imported Neighbors:** {', '.join(context_pkg.imported_neighbors) or 'None'}",
+                f"- **Blast-Radius Callers:** {', '.join(context_pkg.blast_radius_callers) or 'None'}",
+                f"- **Circular Dependencies:** {len(context_pkg.circular_dependencies)}",
+                "",
+            ]
+        )
+    lines.append("## Detected Issues")
+    if not report.issues:
+        lines.append("No issues detected.")
+    else:
+        for idx, issue in enumerate(report.issues, start=1):
+            lines.extend(
+                [
+                    f"### {idx}. [{issue.severity}] {issue.title} (Line {issue.line_number})",
+                    f"- **Category:** {issue.category}",
+                    f"- **Explanation:** {issue.explanation}",
+                    f"- **Suggested Fix:** `{issue.suggested_fix}`",
+                    "",
+                ]
+            )
+    return "\n".join(lines)
 
-# --- Sidebar Configuration ---
+
+# --- Sidebar Navigation & Settings ---
 with st.sidebar:
-    st.header("⚙️ Project Settings")
+    st.markdown("## 🛡️ CodeLens")
+    st.caption("Neuro-Symbolic Python Auditor")
+    st.write("")
+
+    workspace = st.radio(
+        "Navigation",
+        options=[
+            "🔍 File Deep Audit",
+            "🗺️ Repository Map",
+            "📖 Architecture & Glossary",
+        ],
+        label_visibility="collapsed",
+    )
+
+    st.divider()
+    st.markdown("#### ⚙️ Repository Settings")
     project_input = st.text_input("Project Root Directory", value="sample_repo")
     model_choice = st.selectbox(
-        "Gemini Model",
+        "Reasoning Engine",
         options=["gemini-3.5-flash-lite", "gemini-2.5-pro"],
         index=0,
     )
+
+    st.write("")
+    c_clear, c_stat = st.columns([1.4, 1])
+    with c_clear:
+        if st.button("🧹 Clear Cache", use_container_width=True):
+            st.session_state["audit_cache"].clear()
+            st.toast("Audit cache cleared!")
+    with c_stat:
+        st.caption(f"Cached: **{len(st.session_state['audit_cache'])}**")
+
     st.divider()
-    st.markdown(
-        "**Pipeline Stages:**\n"
-        "1. **Gatekeeper (`ast`)**: Syntax fast-fail & complexity\n"
-        "2. **Context (`NetworkX`)**: Cross-file imports & cycles\n"
-        "3. **Security (`Bandit`)**: Offline vulnerability rules\n"
-        "4. **Architect (`Gemini`)**: Single-prompt structured review"
-    )
+    with st.popover("💡 Quick Term Explainer", use_container_width=True):
+        for term, desc in CONCEPT_GLOSSARY.items():
+            st.markdown(f"#### {term}")
+            st.markdown(desc)
+            st.divider()
+
+# --- Clean, Minimal Page Header ---
+st.title("🛡️ CodeLens — AI Code Guardian")
+st.caption("Hybrid Static-Analysis & Cross-File AI Auditor  •  AST Gatekeeper → NetworkX Graph → Bandit → Gemini")
+st.write("")
 
 project_path = Path(project_input).resolve()
 available_files = _list_project_py_files(project_path)
 
-# --- Split-Screen Layout ---
-left_col, right_col = st.columns([1, 1.15], gap="large")
+if not available_files:
+    st.error(f"No Python (`.py`) files found in `{project_input}`. Enter a valid folder path in the sidebar.")
+    st.stop()
 
-with left_col:
-    st.subheader("📄 Target Python Source")
 
-    if not available_files:
-        st.warning(f"No `.py` files found in `{project_input}`. Check the directory path in the sidebar.")
-        st.stop()
+# ==============================================================================
+# WORKSPACE 1: FULL-WIDTH SINGLE-FILE DEEP AUDIT
+# ==============================================================================
+if workspace == "🔍 File Deep Audit":
+    # --- Top Control Bar (Spacious, Single Row) ---
+    ctrl_file, ctrl_run, ctrl_export = st.columns([2.4, 1.1, 1.0], gap="medium")
 
-    selected_rel = st.selectbox("Select file to audit", options=available_files)
+    with ctrl_file:
+        selected_rel = st.selectbox(
+            "Target Python Module",
+            options=available_files,
+            label_visibility="collapsed",
+        )
+
     target_file_path = project_path / selected_rel
     original_code = target_file_path.read_text(encoding="utf-8")
 
-    edited_code = st.text_area(
-        "Code Editor (you can edit live to test fixes or syntax errors)",
-        value=original_code,
-        height=430,
-    )
+    # Keep editor buffer synced in session state per file
+    editor_key = f"code_buffer_{selected_rel}"
+    if editor_key not in st.session_state:
+        st.session_state[editor_key] = original_code
 
-    run_clicked = st.button("🚀 Run AI Code Guardian Audit", type="primary", use_container_width=True)
+    with ctrl_run:
+        run_clicked = st.button("🚀 Run Audit", type="primary", use_container_width=True)
 
-with right_col:
-    st.subheader("📊 Audit Dashboard")
+    state = st.session_state.get("audit_state")
+    with ctrl_export:
+        if state and state.get("target_rel") == selected_rel:
+            md_report = _build_markdown_report(selected_rel, state["report"], state["context_pkg"])
+            st.download_button(
+                "📥 Export (.md)",
+                data=md_report,
+                file_name=f"{Path(selected_rel).stem}_audit_report.md",
+                mime="text/markdown",
+                use_container_width=True,
+            )
+        else:
+            st.button("📥 Export (.md)", disabled=True, use_container_width=True)
 
+    # --- Collapsible Live Code Editor Drawer ---
+    has_results_for_file = bool(state and state.get("target_rel") == selected_rel)
+    with st.expander(f"📄 Source Code Editor — `{selected_rel}` (click to view or edit live)", expanded=not has_results_for_file):
+        edited_code = st.text_area(
+            "Live Python Buffer",
+            key=editor_key,
+            height=300,
+            label_visibility="collapsed",
+        )
+        b_reset, b_note = st.columns([1, 4])
+        with b_reset:
+            if st.button("↺ Reset Code", use_container_width=True):
+                st.session_state[editor_key] = original_code
+                st.rerun()
+        with b_note:
+            st.caption("Edit any line above (e.g., introduce a SyntaxError or fix a secret) and click **🚀 Run Audit**.")
+
+    is_modified = edited_code.replace("\r\n", "\n") != original_code.replace("\r\n", "\n")
+    if is_modified:
+        st.caption("✏️ *Unsaved edits in code buffer — auditing modified preview.*")
+
+    st.write("")
+
+    # --- Execute Pipeline on Click ---
     if run_clicked:
         tmp_path: Path | None = None
         try:
-            is_modified = edited_code.replace("\r\n", "\n") != original_code.replace("\r\n", "\n")
-
             if is_modified:
                 with tempfile.NamedTemporaryFile(
                     mode="w",
@@ -161,12 +372,12 @@ with right_col:
             else:
                 audit_target = target_file_path
 
-            with st.status("Running Hybrid Analysis Pipeline...", expanded=True) as status:
-                st.write("🔍 [1/4] Running Gatekeeper AST syntax & complexity check...")
+            with st.status("Running 4-Stage Neuro-Symbolic Pipeline...", expanded=True) as status:
+                st.write("🔍 **Stage 1 — AST Gatekeeper:** Checking syntax & structural complexity...")
                 gk_result = run_gatekeeper(audit_target)
 
                 if not gk_result.is_valid and gk_result.early_report is not None:
-                    status.update(label="Pipeline halted at Gatekeeper (SyntaxError)", state="error")
+                    status.update(label="Halted at Stage 1: SyntaxError Detected (0 AI Tokens Used)", state="error")
                     st.session_state["audit_state"] = {
                         "report": gk_result.early_report,
                         "context_pkg": None,
@@ -174,25 +385,36 @@ with right_col:
                         "target_rel": selected_rel,
                         "security_alerts": [],
                         "complexity_hints": [],
+                        "from_cache": False,
                     }
                 else:
-                    st.write("🕸️ [2/4] Building NetworkX dependency graph...")
+                    st.write("🕸️ **Stage 2 — NetworkX Graph:** Tracing imports, callers & cycles...")
                     context_pkg, graph = build_context_package(audit_target, project_path)
                     context_pkg.target_file = selected_rel
 
-                    st.write("🛡️ [3/4] Running Bandit offline security scan...")
+                    st.write("🛡️ **Stage 3 — Bandit Scanner:** Running offline vulnerability rules...")
                     security_alerts = run_security_scan(audit_target)
 
-                    st.write(f"🧠 [4/4] Consulting Gemini Architect ({model_choice})...")
-                    report = run_ai_review(
-                        numbered_code=gk_result.numbered_code,
-                        context_pkg=context_pkg,
-                        complexity_hints=gk_result.complexity_hints,
-                        security_alerts=security_alerts,
-                        model_name=model_choice,
-                    )
+                    cache_key = _compute_audit_hash(edited_code, context_pkg, model_choice)
+                    cached_report = st.session_state["audit_cache"].get(cache_key)
 
-                    status.update(label="Audit Complete!", state="complete")
+                    if cached_report is not None:
+                        st.write("⚡ **Stage 4 — Content Cache:** Verified identical code hash (0ms)!")
+                        report = cached_report
+                        from_cache = True
+                    else:
+                        st.write(f"🧠 **Stage 4 — Gemini Architect ({model_choice}):** Reasoning across files...")
+                        report = run_ai_review(
+                            numbered_code=gk_result.numbered_code,
+                            context_pkg=context_pkg,
+                            complexity_hints=gk_result.complexity_hints,
+                            security_alerts=security_alerts,
+                            model_name=model_choice,
+                        )
+                        st.session_state["audit_cache"][cache_key] = report
+                        from_cache = False
+
+                    status.update(label="Audit Complete — All 4 Stages Verified", state="complete")
                     st.session_state["audit_state"] = {
                         "report": report,
                         "context_pkg": context_pkg,
@@ -200,16 +422,19 @@ with right_col:
                         "target_rel": selected_rel,
                         "security_alerts": security_alerts,
                         "complexity_hints": gk_result.complexity_hints,
+                        "from_cache": from_cache,
                     }
+            st.rerun()
         except Exception as exc:
             st.error(f"Audit failed: {exc}")
         finally:
             if tmp_path and tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
 
+    # --- Full-Width Audit Dashboard ---
     state = st.session_state.get("audit_state")
     if not state:
-        st.info("Select a file on the left and click **Run AI Code Guardian Audit** to inspect results.")
+        st.info("Select a Python file at the top and click **🚀 Run Audit** to view full telemetry and dependency graphs.")
     else:
         report: ReviewReport = state["report"]
         context_pkg: ContextPackage | None = state["context_pkg"]
@@ -218,80 +443,240 @@ with right_col:
         sec_alerts: list[SecurityAlert] = state["security_alerts"]
         comp_hints: list[str] = state["complexity_hints"]
 
-        # Top Metrics Row
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Health Score", f"{report.overall_health_score} / 10")
-        m2.metric("Total Issues", len(report.issues))
-        critical_count = sum(1 for i in report.issues if i.severity == "Critical")
-        m3.metric("Critical Issues", critical_count)
+        if state.get("from_cache"):
+            st.caption("⚡ **SHA-256 Cache Hit:** Identical code & neighbor definitions verified.")
 
+        # 4 Full-Width KPI Cards with generous spacing
+        score = report.overall_health_score
+        if score >= 8:
+            score_status, score_cls = "Production Ready", "pill-good"
+        elif score >= 5:
+            score_status, score_cls = "Needs Hardening", "pill-warning"
+        else:
+            score_status, score_cls = "Critical Risk", "pill-critical"
+
+        critical_cnt = sum(1 for i in report.issues if i.severity == "Critical")
+        warning_cnt = sum(1 for i in report.issues if i.severity == "Warning")
+        callers_cnt = len(context_pkg.blast_radius_callers) if context_pkg else 0
+        neighbors_cnt = len(context_pkg.imported_neighbors) if context_pkg else 0
+        cycles_cnt = len(context_pkg.circular_dependencies) if context_pkg else 0
+
+        k1, k2, k3, k4 = st.columns(4, gap="medium")
+        with k1:
+            _render_kpi_card("Health Score", f"{score} / 10", score_status, score_cls)
+        with k2:
+            issue_sub = f"{critical_cnt} Critical  •  {warning_cnt} Warning"
+            issue_cls = "pill-critical" if critical_cnt else ("pill-warning" if warning_cnt else "pill-good")
+            _render_kpi_card("Detected Issues", str(len(report.issues)), issue_sub, issue_cls)
+        with k3:
+            caller_sub = "Upstream dependent files" if callers_cnt else "Entry-point / leaf module"
+            _render_kpi_card("Blast Radius", f"{callers_cnt} Caller(s)", caller_sub, "pill-neutral")
+        with k4:
+            dep_sub = f"{cycles_cnt} Circular loop(s)" if cycles_cnt else "No circular imports"
+            dep_cls = "pill-critical" if cycles_cnt else "pill-good"
+            _render_kpi_card("Dependencies", f"{neighbors_cnt} Import(s)", dep_sub, dep_cls)
+
+        st.write("")
+
+        # Full-Width Tabs
         tab_overview, tab_sec, tab_arch, tab_graph = st.tabs(
-            ["📋 Overview", "🔒 Security", "🏗️ Architecture & Logic", "🕸️ Dependency Graph"]
+            ["📋 Executive Overview", "🔒 Security Posture", "🏗️ Architecture & Logic", "🕸️ Dependency & Blast Radius"]
         )
 
         with tab_overview:
-            st.markdown("#### Architecture Summary")
+            st.write("")
+            st.markdown("#### Architectural Assessment")
             st.info(report.architecture_summary)
 
-            st.markdown("#### All Detected Issues")
+            st.write("")
+            st.markdown(f"#### Prioritized Findings ({len(report.issues)})")
             if not report.issues:
-                st.success("No issues detected! Code looks clean and well-structured.")
+                st.success("Zero issues detected! This module passes all static and architectural checks.")
             else:
                 for issue in report.issues:
                     _render_issue_card(issue)
 
         with tab_sec:
+            st.write("")
             sec_issues = [i for i in report.issues if i.category == "Security"]
-            st.markdown(f"#### Verified Security Issues ({len(sec_issues)})")
+            st.markdown(f"#### Verified Security Vulnerabilities ({len(sec_issues)})")
+            st.caption("Combines offline Bandit rules with Gemini cross-file taint & data-flow tracing.")
             if not sec_issues:
-                st.success("No verified security vulnerabilities found.")
+                st.success("No verified security vulnerabilities detected.")
             else:
                 for issue in sec_issues:
                     _render_issue_card(issue)
 
-            st.markdown(f"#### Raw Bandit Static Clues ({len(sec_alerts)})")
+            st.write("")
+            st.markdown(f"#### Raw Bandit Static Pre-Scan Clues ({len(sec_alerts)})")
             if not sec_alerts:
-                st.caption("Bandit reported zero medium/high-confidence pre-scan alerts.")
+                st.caption("Bandit reported zero medium/high-confidence alerts on this file.")
             else:
                 for alert in sec_alerts:
                     st.warning(
                         f"**[{alert.rule_id}] Line {alert.line_number}** "
-                        f"({alert.severity} / {alert.confidence}): {alert.description}"
+                        f"({alert.severity} Severity / {alert.confidence} Confidence): {alert.description}"
                     )
 
         with tab_arch:
+            st.write("")
             arch_issues = [i for i in report.issues if i.category in {"Architecture", "Logic", "Syntax"}]
-            st.markdown(f"#### Architecture, Logic & Syntax Findings ({len(arch_issues)})")
+            st.markdown(f"#### Structural, Logic & Syntax Findings ({len(arch_issues)})")
             if not arch_issues:
                 st.success("No architectural or logic flaws detected.")
             else:
                 for issue in arch_issues:
                     _render_issue_card(issue)
 
-            st.markdown("#### AST Gatekeeper Complexity Hints")
+            st.write("")
+            st.markdown("#### AST Gatekeeper Complexity Telemetry")
+            st.caption("Flags functions exceeding 50 lines or control-flow nesting deeper than 3 levels.")
             if not comp_hints:
-                st.caption("All functions within recommended line length and nesting thresholds.")
+                st.success("All functions are within healthy line-length and nesting thresholds.")
             else:
                 for hint in comp_hints:
                     st.info(hint)
 
         with tab_graph:
+            st.write("")
             if graph is None or context_pkg is None:
-                st.warning("Dependency graph unavailable (pipeline halted at syntax check).")
+                st.warning("Dependency graph unavailable because Stage 1 (AST Gatekeeper) halted on a SyntaxError.")
             else:
-                st.markdown("#### Project Import Graph")
-                st.caption("🔵 Target File  |  🟢 Imported Neighbors  |  🟡 Blast-Radius Callers")
+                h_left, h_right = st.columns([4, 1])
+                with h_left:
+                    st.markdown("#### Cross-File Dependency & Blast-Radius Map")
+                with h_right:
+                    with st.popover("ℹ️ Graph Legend", use_container_width=True):
+                        st.markdown(
+                            "- 🔵 **Target File:** Module currently under audit.\n"
+                            "- 🟢 **Imported Neighbors:** Local modules this file depends on.\n"
+                            "- 🟡 **Blast-Radius Callers:** Upstream files impacted if this file changes."
+                        )
+
                 dot_source = _graph_to_dot(graph, target_rel)
                 st.graphviz_chart(dot_source, use_container_width=True)
 
-                c1, c2 = st.columns(2)
-                c1.markdown(f"**Imported Neighbors:** {', '.join(context_pkg.imported_neighbors) or 'None'}")
-                c2.markdown(f"**Blast-Radius Callers:** {', '.join(context_pkg.blast_radius_callers) or 'None'}")
+                st.write("")
+                c1, c2 = st.columns(2, gap="large")
+                with c1:
+                    st.markdown("**🟢 Imported Neighbors (Downstream)**")
+                    st.caption("Files whose functions are extracted for cross-file vulnerability tracing.")
+                    st.code(", ".join(context_pkg.imported_neighbors) or "None")
+                with c2:
+                    st.markdown("**🟡 Blast-Radius Callers (Upstream)**")
+                    st.caption("Files importing this module that would be impacted by breaking changes.")
+                    st.code(", ".join(context_pkg.blast_radius_callers) or "None")
 
                 if context_pkg.circular_dependencies:
                     st.error(
-                        "**Circular Imports Detected:** "
-                        + "; ".join(" -> ".join(c) for c in context_pkg.circular_dependencies)
+                        "**🔄 Circular Dependency Detected:** "
+                        + "; ".join(" → ".join(c) for c in context_pkg.circular_dependencies)
                     )
                 else:
-                    st.success("No circular dependencies involving this file.")
+                    st.success("✅ **Acyclic:** No circular dependencies involving this module.")
+
+
+# ==============================================================================
+# WORKSPACE 2: FULL REPOSITORY ARCHITECTURE MAP
+# ==============================================================================
+elif workspace == "🗺️ Repository Map":
+    st.subheader(f"🗺️ Full Repository Dependency Topology (`{project_input}`)")
+    st.caption(
+        "Visualizes all local Python modules, import directions, hub files, and circular dependency cycles across the entire project."
+    )
+    st.write("")
+
+    first_file = project_path / available_files[0]
+    _, full_graph = build_context_package(first_file, project_path)
+
+    all_cycles = list(nx.simple_cycles(full_graph))
+    most_imported = max(full_graph.nodes(), key=lambda n: full_graph.in_degree(n), default="None")
+
+    m1, m2, m3, m4 = st.columns(4, gap="medium")
+    with m1:
+        _render_kpi_card("Python Modules", str(full_graph.number_of_nodes()), "Indexed in AST graph")
+    with m2:
+        _render_kpi_card("Import Links", str(full_graph.number_of_edges()), "Directed internal edges")
+    with m3:
+        _render_kpi_card("Core Hub Module", most_imported, f"{full_graph.in_degree(most_imported)} incoming caller(s)")
+    with m4:
+        cyc_cls = "pill-critical" if all_cycles else "pill-good"
+        _render_kpi_card("Circular Cycles", str(len(all_cycles)), "Architectural coupling", cyc_cls)
+
+    st.write("")
+    st.graphviz_chart(_graph_to_dot(full_graph, target_rel=None), use_container_width=True)
+
+    if all_cycles:
+        st.error(
+            "**Circular Import Loops Found in Repository:**\n"
+            + "\n".join(f"- `{' → '.join(cycle + [cycle[0]])}`" for cycle in all_cycles)
+        )
+    else:
+        st.success("✅ Clean DAG (Directed Acyclic Graph) — Zero circular imports across the repository.")
+
+    st.write("")
+    st.markdown("#### Module Coupling Breakdown")
+    rows = []
+    for node in sorted(full_graph.nodes()):
+        rows.append(
+            {
+                "Module": node,
+                "Imported Neighbors (Out-Degree)": full_graph.out_degree(node),
+                "Blast-Radius Callers (In-Degree)": full_graph.in_degree(node),
+                "Role": (
+                    "Core Shared Dependency"
+                    if full_graph.in_degree(node) >= 2
+                    else ("Entry Point / Caller" if full_graph.in_degree(node) == 0 else "Intermediate Service")
+                ),
+            }
+        )
+    st.dataframe(rows, use_container_width=True, hide_index=True)
+
+
+# ==============================================================================
+# WORKSPACE 3: ARCHITECTURE & VIVA EXPLAINER GUIDE
+# ==============================================================================
+else:
+    st.subheader("📖 How CodeLens Works (Neuro-Symbolic Architecture)")
+    st.caption("Designed for technical walkthroughs, code reviews, and viva presentations.")
+    st.write("")
+
+    s1, s2 = st.columns(2, gap="large")
+    with s1:
+        with st.container(border=True):
+            st.markdown("#### 1. AST Gatekeeper (`ast`)")
+            st.markdown(
+                "Parses Python syntax locally using `ast.parse`. Halts immediately on `SyntaxError` "
+                "(0 API tokens spent) and measures function line length and loop/if nesting depth."
+            )
+        with st.container(border=True):
+            st.markdown("#### 3. Bandit Security Scanner (`bandit`)")
+            st.markdown(
+                "Runs deterministic offline security rules in JSON mode to catch hardcoded secrets, "
+                "`eval()`, SQL injection, and weak hashes before the AI ever sees the code."
+            )
+
+    with s2:
+        with st.container(border=True):
+            st.markdown("#### 2. NetworkX Dependency Graph (`networkx`)")
+            st.markdown(
+                "Builds a directed import graph across the entire repository to detect circular imports, "
+                "blast-radius callers, and extracts only the neighbor definitions actually called."
+            )
+        with st.container(border=True):
+            st.markdown("#### 4. Gemini Architect (`google-genai` + `Pydantic`)")
+            st.markdown(
+                "Receives a single pre-packed 4-section prompt and returns a strict Pydantic-validated "
+                "`ReviewReport` with a deterministic severity floor and rule-based health scoring."
+            )
+
+    st.write("")
+    st.markdown("### Key Engineering Concepts Explained")
+    c_left, c_right = st.columns(2, gap="large")
+    items = list(CONCEPT_GLOSSARY.items())
+    for idx, (term, explanation) in enumerate(items):
+        target_col = c_left if idx % 2 == 0 else c_right
+        with target_col:
+            with st.container(border=True):
+                st.markdown(f"#### {term}")
+                st.markdown(explanation)
