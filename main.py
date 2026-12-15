@@ -1,220 +1,149 @@
 """
 main.py
 -------
-Module 6: CLI Orchestrator & Terminal Dashboard Renderer using `Typer` + `Rich`.
-Sequentially runs Modules 2 -> 3 -> 4 -> 5 with animated progress spinners,
-halting immediately on syntax errors, and renders a color-coded audit dashboard.
+Module 6: Multi-Language Command-Line Interface (CLI) using `Typer` and `Rich`.
+Orchestrates Modules 2 -> 3 -> 4 -> 5 into a fast, developer-friendly terminal audit tool.
 """
 
 from pathlib import Path
-from typing import Optional
-import typer
 from rich.console import Console
 from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
-from rich.text import Text
+import typer
 
 from ai_reviewer import run_ai_review
 from context_builder import build_context_package
 from gatekeeper import run_gatekeeper
-from schemas import ContextPackage, ReviewReport
+from schemas import ReviewReport
 from security_scanner import run_security_scan
 
 app = typer.Typer(
-    name="ai-code-guardian",
-    help="AI Code Guardian — Hybrid Static-Analysis + AI Python Code Reviewer",
+    name="codelens",
+    help="CodeLens — Multi-Language Hybrid Neuro-Symbolic AI Code Auditor.",
     add_completion=False,
 )
 console = Console()
 
-
-@app.callback()
-def main_callback() -> None:
-    """AI Code Guardian CLI entrypoint."""
-
-
 SEVERITY_STYLES = {
-    "Critical": "bold white on red",
-    "Warning": "bold black on yellow",
-    "Info": "bold white on blue",
+    "Critical": "bold red",
+    "Warning": "bold yellow",
+    "Info": "bold cyan",
 }
 
 
-def _score_color(score: int) -> str:
-    """Returns a Rich color name based on the 1-10 health score."""
-    if score >= 8:
-        return "green"
-    if score >= 5:
-        return "yellow"
-    return "red"
+def _render_report(report: ReviewReport, target_label: str, highlight_lang: str = "python") -> None:
+    """Renders a ReviewReport in Rich terminal tables and panels."""
+    score = report.overall_health_score
+    score_color = "green" if score >= 8 else ("yellow" if score >= 5 else "red")
 
-
-def _render_dashboard(
-    target_path: Path,
-    report: ReviewReport,
-    context_pkg: ContextPackage | None = None,
-) -> None:
-    """Renders the complete terminal audit dashboard using Rich components."""
     console.print()
-
-    # 1. Health Score & Architecture Summary Panel
-    color = _score_color(report.overall_health_score)
-    header_text = Text()
-    header_text.append("Target File: ", style="bold")
-    header_text.append(f"{target_path}\n")
-    header_text.append("Health Score: ", style="bold")
-    header_text.append(f"{report.overall_health_score}/10\n\n", style=f"bold {color}")
-    header_text.append("Architecture Summary:\n", style="bold underline")
-    header_text.append(report.architecture_summary)
-
     console.print(
         Panel(
-            header_text,
-            title="[bold cyan]AI Code Guardian — Audit Report[/bold cyan]",
-            border_style=color,
-            padding=(1, 2),
+            f"[bold]Target File:[/bold] {target_label}  ([dim]{highlight_lang}[/dim])\n"
+            f"[bold]Health Score:[/bold] [{score_color}]{score} / 10[/{score_color}]\n\n"
+            f"[bold]Architecture Summary:[/bold]\n{report.architecture_summary}",
+            title="[bold blue]CodeLens — Audit Report[/bold blue]",
+            border_style="blue",
         )
     )
 
-    # 2. Cross-File Dependency Context Panel (skipped if Gatekeeper halted early)
-    if context_pkg is not None:
-        neighbors = ", ".join(context_pkg.imported_neighbors) or "None"
-        callers = ", ".join(context_pkg.blast_radius_callers) or "None"
-        cycles = (
-            "; ".join(" -> ".join(c) for c in context_pkg.circular_dependencies)
-            if context_pkg.circular_dependencies
-            else "None detected"
-        )
-        cycle_style = "bold red" if context_pkg.circular_dependencies else "green"
-
-        graph_info = Text()
-        graph_info.append("Imported Neighbors: ", style="bold")
-        graph_info.append(f"{neighbors}\n")
-        graph_info.append("Blast-Radius Callers: ", style="bold")
-        graph_info.append(f"{callers}\n")
-        graph_info.append("Circular Imports: ", style="bold")
-        graph_info.append(cycles, style=cycle_style)
-
-        console.print(
-            Panel(
-                graph_info,
-                title="[bold magenta]Cross-File Dependency Context[/bold magenta]",
-                border_style="magenta",
-                padding=(0, 2),
-            )
-        )
-
-    # 3. Issues Table
     if not report.issues:
-        console.print(
-            Panel(
-                "[bold green]No issues detected! Your code looks clean, secure, and well-structured.[/bold green]",
-                border_style="green",
-            )
-        )
+        console.print("[bold green]No issues detected! Code looks clean and well-structured.[/bold green]\n")
         return
 
-    table = Table(
-        title=f"Detected Issues ({len(report.issues)})",
-        show_header=True,
-        header_style="bold cyan",
-        show_lines=True,
-        expand=True,
-    )
-    table.add_column("Line", justify="right", width=6, style="bold")
-    table.add_column("Severity", justify="center", width=11)
-    table.add_column("Category", justify="center", width=13)
-    table.add_column("Issue & Explanation", ratio=1)
+    table = Table(title="Detected Issues", show_lines=True, header_style="bold magenta")
+    table.add_column("Line", justify="right", width=6)
+    table.add_column("Severity", width=10)
+    table.add_column("Category", width=13)
+    table.add_column("Finding & Explanation", ratio=2)
+    table.add_column("Suggested Fix", ratio=2)
 
     for issue in report.issues:
-        badge_style = SEVERITY_STYLES.get(issue.severity, "bold")
-        severity_badge = Text(f" {issue.severity.upper()} ", style=badge_style)
-
-        details = Text()
-        details.append(f"{issue.title}\n", style="bold white")
-        details.append(issue.explanation, style="dim")
-
+        sev_style = SEVERITY_STYLES.get(issue.severity, "white")
         line_str = str(issue.line_number) if issue.line_number > 0 else "File"
-        table.add_row(line_str, severity_badge, issue.category, details)
+        finding_text = f"[bold]{issue.title}[/bold]\n{issue.explanation}"
+        fix_renderable = Syntax(issue.suggested_fix, highlight_lang, theme="monokai", word_wrap=True)
+
+        table.add_row(
+            line_str,
+            f"[{sev_style}]{issue.severity}[/{sev_style}]",
+            issue.category,
+            finding_text,
+            fix_renderable,
+        )
 
     console.print(table)
-
-    # 4. Recommended Fixes Section
-    console.print("\n[bold cyan]Recommended Fixes:[/bold cyan]")
-    for idx, issue in enumerate(report.issues, start=1):
-        line_label = f"Line {issue.line_number}" if issue.line_number > 0 else "File-level"
-        console.print(f"\n[bold]{idx}. [{issue.severity}] {issue.title} ({line_label})[/bold]")
-        console.print(
-            Panel(
-                Syntax(issue.suggested_fix, "python", theme="monokai", word_wrap=True),
-                border_style="dim",
-                padding=(0, 1),
-            )
-        )
+    console.print()
 
 
 @app.command("check")
 def check_file(
-    target_file: Path = typer.Argument(..., help="Path to the target Python (.py) file to audit."),
-    project_dir: Optional[Path] = typer.Option(
+    file_path: Path = typer.Argument(..., exists=True, readable=True, help="Path to the source file to audit."),
+    project_dir: Path | None = typer.Option(
         None,
         "--project-dir",
         "-p",
-        help="Root directory of the project for dependency graph analysis (defaults to target file's parent folder).",
+        help="Root directory of the project for dependency graph analysis (defaults to file's parent folder).",
     ),
     model: str = typer.Option(
         "gemini-3.5-flash-lite",
         "--model",
         "-m",
-        help="Gemini model ID to use for architectural and cross-file reasoning.",
+        help="Gemini model to use for architectural reasoning.",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Print raw Pydantic JSON output instead of formatted terminal tables.",
     ),
 ) -> None:
-    """Run the hybrid static-analysis + AI code audit on a Python file."""
-    if not target_file.exists() or not target_file.is_file():
-        console.print(f"[bold red]Error:[/bold red] File not found: {target_file}")
-        raise typer.Exit(code=1)
+    """Run the 4-stage hybrid neuro-symbolic audit on a target source file."""
+    target = file_path.resolve()
+    root = project_dir.resolve() if project_dir else target.parent
 
-    if target_file.suffix != ".py":
-        console.print("[bold red]Error:[/bold red] AI Code Guardian only supports Python (.py) files.")
-        raise typer.Exit(code=1)
+    try:
+        if not json_output:
+            console.print(f"[dim][1/4] Running AST Gatekeeper on {target.name}...[/dim]")
+        gk_result = run_gatekeeper(target)
+        lang_spec = gk_result.language_spec
 
-    resolved_target = target_file.resolve()
-    resolved_project = project_dir.resolve() if project_dir else resolved_target.parent
-
-    # Stage 1: Gatekeeper (AST Syntax & Complexity)
-    with console.status("[bold cyan][1/4] Running Gatekeeper AST check...[/bold cyan]"):
-        gk_result = run_gatekeeper(resolved_target)
-
-    if not gk_result.is_valid and gk_result.early_report is not None:
-        console.print("[bold red]Gatekeeper halted pipeline due to a syntax error.[/bold red]")
-        _render_dashboard(target_file, gk_result.early_report, context_pkg=None)
-        raise typer.Exit(code=1)
-
-    # Stage 2: Context Builder (NetworkX Dependency Graph)
-    with console.status("[bold cyan][2/4] Mapping cross-file dependency graph...[/bold cyan]"):
-        context_pkg, _ = build_context_package(resolved_target, resolved_project)
-
-    # Stage 3: Security Scanner (Bandit)
-    with console.status("[bold cyan][3/4] Running Bandit static security scan...[/bold cyan]"):
-        security_alerts = run_security_scan(resolved_target)
-
-    # Stage 4: AI Reviewer (Single Pre-Packed Prompt -> Gemini)
-    with console.status(f"[bold cyan][4/4] Consulting Gemini Architect ({model})...[/bold cyan]"):
-        try:
-            report = run_ai_review(
-                numbered_code=gk_result.numbered_code,
-                context_pkg=context_pkg,
-                complexity_hints=gk_result.complexity_hints,
-                security_alerts=security_alerts,
-                model_name=model,
-            )
-        except Exception as exc:
-            console.print(f"[bold red]AI Review failed:[/bold red] {exc}")
+        if not gk_result.is_valid and gk_result.early_report is not None:
+            if json_output:
+                typer.echo(gk_result.early_report.model_dump_json(indent=2))
+            else:
+                _render_report(gk_result.early_report, target.name, lang_spec.highlight_lang)
             raise typer.Exit(code=1)
 
-    # Render Final Terminal Dashboard
-    _render_dashboard(target_file, report, context_pkg=context_pkg)
+        if not json_output:
+            console.print(f"[dim][2/4] Building NetworkX dependency graph across {root.name}/...[/dim]")
+        context_pkg, _ = build_context_package(target, root)
+
+        if not json_output:
+            console.print(f"[dim][3/4] Running static security scan ({lang_spec.display_name})...[/dim]")
+        security_alerts = run_security_scan(target)
+
+        if not json_output:
+            console.print(f"[dim][4/4] Consulting Gemini Architect ({model})...[/dim]")
+        report = run_ai_review(
+            numbered_code=gk_result.numbered_code,
+            context_pkg=context_pkg,
+            complexity_hints=gk_result.complexity_hints,
+            security_alerts=security_alerts,
+            model_name=model,
+            language_name=lang_spec.display_name,
+        )
+
+        if json_output:
+            typer.echo(report.model_dump_json(indent=2))
+        else:
+            _render_report(report, context_pkg.target_file, lang_spec.highlight_lang)
+
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        console.print(f"[bold red]Audit Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

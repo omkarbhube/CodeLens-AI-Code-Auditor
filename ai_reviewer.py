@@ -2,9 +2,8 @@
 ai_reviewer.py
 --------------
 Module 5: Pre-Packed Prompt Assembler & LLM Engine using `google-genai` + `Pydantic`.
-Combines AST complexity hints, NetworkX cross-file context, Bandit security alerts,
-and the line-numbered target file into a single structured Gemini API call with
-automatic retry/fallback resilience, deterministic severity floor, and deterministic scoring.
+Supports multiple programming languages dynamically, enforces a deterministic severity
+floor over confirmed static alerts, and computes rule-based 1-10 health scores.
 """
 
 import os
@@ -20,7 +19,13 @@ load_dotenv()
 SEVERITY_ORDER = {"Critical": 0, "Warning": 1, "Info": 2}
 SEVERITY_PENALTIES = {"Critical": 3.0, "Warning": 1.5, "Info": 0.5}
 FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-pro"]
-CRITICAL_KEYWORDS = ("sql injection", "hardcoded", "command injection", "arbitrary code execution")
+CRITICAL_KEYWORDS = (
+    "sql injection",
+    "hardcoded",
+    "command injection",
+    "arbitrary code execution",
+    "buffer overflow",
+)
 
 
 def build_prepacked_prompt(
@@ -28,19 +33,20 @@ def build_prepacked_prompt(
     context_pkg: ContextPackage,
     complexity_hints: list[str],
     security_alerts: list[SecurityAlert],
+    language_name: str = "Python",
 ) -> str:
     """
     Assembles all local static-analysis clues and graph context into a single,
-    4-section pre-packed prompt for the Gemini API.
+    4-section pre-packed prompt tailored to `language_name`.
     """
-    system_section = """[SYSTEM INSTRUCTIONS]
-You are a Senior Python Security & Software Architect conducting a rigorous code review.
-Your task is to analyze the target Python file using the cross-file dependency context and static analysis clues provided below.
+    system_section = f"""[SYSTEM INSTRUCTIONS]
+You are a Senior {language_name} Security & Software Architect conducting a rigorous code review.
+Your task is to analyze the target {language_name} file using the cross-file dependency context and static analysis clues provided below.
 
 Follow these strict rules:
-1. Verify Static Security Clues: Review every Bandit alert listed in [STATIC SCAN CLUES]. If an alert is a genuine vulnerability, include it with an accurate severity and concrete fix. If it is a false positive (e.g., a harmless test string), discard it.
-2. Trace Cross-File Data Flows: Inspect [GRAPH CONTEXT] to trace how data flows from the target file into imported neighbor functions (such as unsanitized inputs passed to SQL queries or external calls) and evaluate blast-radius risks for callers.
-3. Spot Architectural, SOLID & Logic Flaws: Identify tight coupling, circular dependencies, missing error handling, race conditions, or violations of clean Python design.
+1. Verify Static Security Clues: Review every static alert listed in [STATIC SCAN CLUES]. If an alert is a genuine vulnerability, include it with an accurate severity and concrete {language_name} fix. If it is a false positive, discard it.
+2. Trace Cross-File Data Flows: Inspect [GRAPH CONTEXT] to trace how data flows from the target file into imported neighbor functions/modules (such as unsanitized inputs passed to SQL queries, eval, or unsafe memory calls) and evaluate blast-radius risks for callers.
+3. Spot Architectural, SOLID & Logic Flaws: Identify tight coupling, circular dependencies, missing error handling, race conditions, or violations of clean {language_name} design.
 4. Line Accuracy: Reference the exact 1-based line numbers shown in [TARGET FILE CODE]. Use line 0 only for file-wide architectural issues."""
 
     neighbors_str = ", ".join(context_pkg.imported_neighbors) or "None"
@@ -61,6 +67,7 @@ Follow these strict rules:
         definitions_str = "No external neighbor functions/classes called."
 
     graph_section = f"""[GRAPH CONTEXT]
+Target Language: {language_name}
 Target File: {context_pkg.target_file}
 Imported Neighbor Files: {neighbors_str}
 Blast-Radius Callers (files importing target): {callers_str}
@@ -89,7 +96,7 @@ Extracted Neighbor Definitions Called by Target:
 AST Structural Complexity Hints:
 {hints_str}
 
-Bandit Static Security Alerts:
+Static Security Scanner Alerts:
 {alerts_str}"""
 
     code_section = f"""[TARGET FILE CODE]
@@ -106,12 +113,12 @@ def _enforce_severity_floor(
     Enforces a deterministic minimum severity floor so confirmed static alerts
     and severe vulnerability classes cannot be downgraded across LLM runs.
     """
-    bandit_lines = {alert.line_number for alert in security_alerts}
+    scanner_lines = {alert.line_number for alert in security_alerts}
 
     for issue in issues:
         if issue.category == "Security":
             text = f"{issue.title} {issue.explanation}".lower()
-            if issue.line_number in bandit_lines or any(kw in text for kw in CRITICAL_KEYWORDS):
+            if issue.line_number in scanner_lines or any(kw in text for kw in CRITICAL_KEYWORDS):
                 issue.severity = "Critical"
 
     return issues
@@ -134,11 +141,15 @@ def _deduplicate_and_sort_issues(issues: list[CodeIssue]) -> list[CodeIssue]:
 def _calculate_health_score(issues: list[CodeIssue]) -> int:
     """
     Computes a deterministic 1-10 health score from deduplicated issues:
-    starts at 10.0 and subtracts fixed severity weights.
+    reserves 10/10 strictly for files with zero issues and caps files with
+    any active findings at 9/10.
     """
+    if not issues:
+        return 10
+
     total_penalty = sum(SEVERITY_PENALTIES.get(issue.severity, 0.0) for issue in issues)
-    raw_score = round(10.0 - total_penalty)
-    return max(1, min(10, raw_score))
+    raw_score = int(10.0 - total_penalty)
+    return max(1, min(9, raw_score))
 
 
 def run_ai_review(
@@ -147,6 +158,7 @@ def run_ai_review(
     complexity_hints: list[str],
     security_alerts: list[SecurityAlert],
     model_name: str = "gemini-3.5-flash-lite",
+    language_name: str = "Python",
 ) -> ReviewReport:
     """
     Sends the single pre-packed prompt to Gemini with strict Pydantic structured output
@@ -164,6 +176,7 @@ def run_ai_review(
         context_pkg=context_pkg,
         complexity_hints=complexity_hints,
         security_alerts=security_alerts,
+        language_name=language_name,
     )
 
     client = genai.Client(api_key=api_key)

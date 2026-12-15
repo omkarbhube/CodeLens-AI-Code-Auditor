@@ -1,68 +1,131 @@
 """
 security_scanner.py
 -------------------
-Module 4: Offline Vulnerability Scanner using Bandit in JSON output mode.
-Runs deterministic AST-based security rules against the target Python file
-and extracts medium/high-confidence alerts as pre-scan clues for the AI reviewer.
+Module 4: Multi-Language Offline Static Security Scanner.
+- Routes `.py` files through `Bandit` in JSON mode.
+- Routes JS, TS, Java, C, and C++ files through a deterministic offline static rule
+  engine (< 1 ms, zero network timeouts) covering eval, hardcoded secrets, SQL injection,
+  XSS sinks, C/C++ buffer overflows, and weak cryptographic hashes.
 """
 
+from dataclasses import dataclass
 import json
+from pathlib import Path
+import re
 import subprocess
 import sys
-from pathlib import Path
-from pydantic import BaseModel, Field
+from language_registry import LanguageSpec, get_language_spec
 
 
-class SecurityAlert(BaseModel):
-    """Represents a single static security clue detected by Bandit."""
-
-    rule_id: str = Field(..., description="Bandit test ID (e.g., B105, B608).")
-    test_name: str = Field(..., description="Short Bandit plugin name.")
-    line_number: int = Field(..., description="1-based line number where the issue occurs.")
-    severity: str = Field(..., description="Bandit severity rating (HIGH, MEDIUM, LOW).")
-    confidence: str = Field(..., description="Bandit confidence rating (HIGH, MEDIUM, LOW).")
-    description: str = Field(..., description="Human-readable explanation from Bandit.")
-    code_snippet: str = Field(..., description="Offending line(s) of code flagged by Bandit.")
+@dataclass
+class SecurityAlert:
+    rule_id: str
+    severity: str
+    confidence: str
+    line_number: int
+    description: str
+    code_snippet: str
 
 
-def run_security_scan(file_path: str | Path) -> list[SecurityAlert]:
-    """
-    Runs Bandit programmatically on `file_path` in JSON mode and returns
-    structured medium/high-confidence security alerts.
-    """
-    target = Path(file_path).resolve()
-    if not target.exists() or not target.is_file():
-        raise FileNotFoundError(f"Target file not found for security scan: {target}")
+MULTILANG_STATIC_RULES: list[tuple[str, str, re.Pattern[str], str]] = [
+    (
+        "SEC-EVAL-001",
+        "HIGH",
+        re.compile(r"\b(?:eval|Function)\s*\("),
+        "Dynamic code execution via eval()/Function() allows arbitrary code injection.",
+    ),
+    (
+        "SEC-SECRET-002",
+        "HIGH",
+        re.compile(r"""(?:api_key|secret|password|passwd|token|private_key)\s*[:=]\s*['"][^'"]{8,}['"]""", re.IGNORECASE),
+        "Hardcoded credential or API secret detected in source code.",
+    ),
+    (
+        "SEC-SQLI-003",
+        "HIGH",
+        re.compile(r"""(?:SELECT|INSERT|UPDATE|DELETE)\b.*(?:\+\s*\w+|\$\{[^}]+\})""", re.IGNORECASE),
+        "Potential SQL injection via dynamic string concatenation or interpolation.",
+    ),
+    (
+        "SEC-XSS-004",
+        "MEDIUM",
+        re.compile(r"\.innerHTML\s*=|dangerouslySetInnerHTML"),
+        "Direct DOM HTML injection sink may expose the application to Cross-Site Scripting (XSS).",
+    ),
+    (
+        "SEC-MEM-005",
+        "HIGH",
+        re.compile(r"\b(?:strcpy|strcat|sprintf|gets)\s*\("),
+        "Unbounded C/C++ string operation risks stack/heap buffer overflow.",
+    ),
+    (
+        "SEC-CRYPTO-006",
+        "MEDIUM",
+        re.compile(r"\b(?:MD5|SHA1|md5|sha1)\b"),
+        "Use of weak cryptographic hash function (MD5/SHA-1).",
+    ),
+]
 
-    # Invoke Bandit via the active Python interpreter (`python -m bandit -f json -q <target>`)
-    # Note: Bandit exits with return code 0 (no issues) or 1 (issues found), both of which produce valid JSON.
-    cmd = [sys.executable, "-m", "bandit", "-f", "json", "-q", str(target)]
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
 
-    if not result.stdout.strip():
+def _run_bandit_python(path: Path) -> list[SecurityAlert]:
+    """Executes Bandit on a Python file and parses medium/high confidence findings."""
+    cmd = [sys.executable, "-m", "bandit", "-f", "json", "-q", str(path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+    if not proc.stdout.strip():
         return []
 
     try:
-        report_data = json.loads(result.stdout)
+        payload = json.loads(proc.stdout)
     except json.JSONDecodeError:
         return []
 
     alerts: list[SecurityAlert] = []
-    for item in report_data.get("results", []):
-        confidence = str(item.get("issue_confidence", "")).upper()
-        if confidence not in {"HIGH", "MEDIUM"}:
-            continue
-
-        alerts.append(
-            SecurityAlert(
-                rule_id=item.get("test_id", "UNKNOWN"),
-                test_name=item.get("test_name", "unknown_check"),
-                line_number=int(item.get("line_number", 0)),
-                severity=str(item.get("issue_severity", "MEDIUM")).upper(),
-                confidence=confidence,
-                description=item.get("issue_text", "").strip(),
-                code_snippet=item.get("code", "").strip(),
+    for item in payload.get("results", []):
+        sev = item.get("issue_severity", "LOW").upper()
+        conf = item.get("issue_confidence", "LOW").upper()
+        if sev in {"MEDIUM", "HIGH"} and conf in {"MEDIUM", "HIGH"}:
+            alerts.append(
+                SecurityAlert(
+                    rule_id=item.get("test_id", "B000"),
+                    severity=sev,
+                    confidence=conf,
+                    line_number=int(item.get("line_number", 0)),
+                    description=item.get("issue_text", "Security issue flagged by Bandit."),
+                    code_snippet=(item.get("code") or "").strip(),
+                )
             )
-        )
-
     return alerts
+
+
+def _run_multilang_static_rules(path: Path, spec: LanguageSpec) -> list[SecurityAlert]:
+    """Applies deterministic offline multi-language security rules in < 1 ms."""
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    alerts: list[SecurityAlert] = []
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if stripped.startswith(("//", "/*", "*")):
+            continue
+        for rule_id, severity, pattern, desc in MULTILANG_STATIC_RULES:
+            if pattern.search(line):
+                alerts.append(
+                    SecurityAlert(
+                        rule_id=rule_id,
+                        severity=severity,
+                        confidence="HIGH",
+                        line_number=idx,
+                        description=desc,
+                        code_snippet=stripped,
+                    )
+                )
+    return alerts
+
+
+def run_security_scan(file_path: str | Path) -> list[SecurityAlert]:
+    """Runs language-appropriate offline static security analysis on `file_path`."""
+    path = Path(file_path)
+    spec = get_language_spec(path)
+
+    if spec.key == "python":
+        return _run_bandit_python(path)
+    return _run_multilang_static_rules(path, spec)
